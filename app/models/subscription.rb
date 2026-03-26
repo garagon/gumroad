@@ -722,6 +722,8 @@ class Subscription < ApplicationRecord
         end
       end
 
+      create_plan_change_for_price_update_if_needed! if is_deactivated
+
       pending_cancellation ? true : false
     end
   end
@@ -939,6 +941,34 @@ class Subscription < ApplicationRecord
 
     def last_successful_not_reversed_or_refunded_charge_at
       successful_purchases.not_fully_refunded.not_chargedback_or_chargedback_reversed.order(succeeded_at: :desc).first&.succeeded_at
+    end
+
+    def create_plan_change_for_price_update_if_needed!
+      return unless link&.is_tiered_membership?
+      return if is_installment_plan?
+
+      current_tier = tier
+      return unless current_tier&.apply_price_changes_to_existing_memberships?
+
+      existing_price = original_purchase.displayed_price_cents
+      new_price = nil
+      ActiveRecord::Base.transaction do
+        original_purchase.set_price_and_rate
+        new_price = original_purchase.displayed_price_cents
+        raise ActiveRecord::Rollback
+      end
+
+      return if new_price.nil? || new_price <= 0 || existing_price == new_price
+
+      subscription_plan_changes.for_product_price_change.alive.each(&:mark_deleted!)
+      subscription_plan_changes.create!(
+        tier: current_tier,
+        recurrence: recurrence,
+        perceived_price_cents: new_price,
+        for_product_price_change: true,
+        effective_on: Time.current.to_date,
+        notified_subscriber_at: Time.current,
+      )
     end
 
     def tier_price

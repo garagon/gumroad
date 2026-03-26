@@ -2933,5 +2933,115 @@ describe Subscription::UpdaterService, :vcr do
         expect(result[:error_message]).to eq("This installment plan has already been completed and cannot be restarted.")
       end
     end
+
+    context "when resubscribing after a membership price change" do
+      let(:product) do
+        recurrence_price_values = [
+          { monthly: { enabled: true, price: 5 } },
+          { monthly: { enabled: true, price: 10 } }
+        ]
+        create(:membership_product_with_preset_tiered_pricing, recurrence_price_values:)
+      end
+      let(:tier) { product.tiers.first }
+      let(:monthly_price) { product.prices.alive.find_by!(recurrence: BasePrice::Recurrence::MONTHLY) }
+      let(:tier_price) { tier.prices.alive.find_by!(recurrence: BasePrice::Recurrence::MONTHLY) }
+      let(:original_price_cents) { 3_00 }
+      let(:buyer) { create(:user, credit_card: create(:credit_card)) }
+      let(:subscription) do
+        sub = create(:subscription, link: product, user: buyer, credit_card: buyer.credit_card)
+        create(:purchase,
+          link: product,
+          email: buyer.email,
+          price_cents: original_price_cents,
+          displayed_price_cents: original_price_cents,
+          is_original_subscription_purchase: true,
+          subscription: sub,
+          variant_attributes: [tier],
+          succeeded_at: 2.months.ago,
+          created_at: 2.months.ago,
+          purchaser: buyer,
+        )
+        sub
+      end
+
+      before do
+        tier.update!(apply_price_changes_to_existing_memberships: true, subscription_price_change_effective_date: 7.days.from_now.to_date)
+        subscription.cancel_effective_immediately!
+      end
+
+      it "applies the current tier price when the subscription is overdue for a charge" do
+        new_tier_price_cents = tier_price.price_cents
+
+        result = described_class.new(
+          subscription: subscription,
+          params: {
+            variants: [tier.external_id],
+            price_id: monthly_price.external_id,
+            quantity: 1,
+            use_existing_card: true,
+            perceived_price_cents: new_tier_price_cents,
+            perceived_upgrade_price_cents: new_tier_price_cents,
+          },
+          logged_in_user: buyer,
+          remote_ip: "127.0.0.1",
+          gumroad_guid: "abc123",
+        ).perform
+
+        expect(result[:success]).to eq(true)
+        expect(subscription.reload.alive?).to be(true)
+        expect(subscription.original_purchase.displayed_price_cents).to eq(new_tier_price_cents)
+      end
+
+      it "creates a plan change for the next billing cycle when the subscription is not overdue" do
+        subscription.update!(cancelled_at: nil, deactivated_at: nil)
+        subscription.cancel!
+        new_tier_price_cents = tier_price.price_cents
+
+        result = described_class.new(
+          subscription: subscription,
+          params: {
+            variants: [tier.external_id],
+            price_id: monthly_price.external_id,
+            quantity: 1,
+            use_existing_card: true,
+            perceived_price_cents: original_price_cents,
+            perceived_upgrade_price_cents: 0,
+          },
+          logged_in_user: buyer,
+          remote_ip: "127.0.0.1",
+          gumroad_guid: "abc123",
+        ).perform
+
+        expect(result[:success]).to eq(true)
+        expect(subscription.reload.alive?).to be(true)
+      end
+
+      context "when apply_price_changes_to_existing_memberships is disabled" do
+        before do
+          tier.update!(apply_price_changes_to_existing_memberships: false)
+        end
+
+        it "does not update the price on resubscription" do
+          result = described_class.new(
+            subscription: subscription,
+            params: {
+              variants: [tier.external_id],
+              price_id: monthly_price.external_id,
+              quantity: 1,
+              use_existing_card: true,
+              perceived_price_cents: original_price_cents,
+              perceived_upgrade_price_cents: original_price_cents,
+            },
+            logged_in_user: buyer,
+            remote_ip: "127.0.0.1",
+            gumroad_guid: "abc123",
+          ).perform
+
+          expect(result[:success]).to eq(true)
+          expect(subscription.reload.alive?).to be(true)
+          expect(subscription.original_purchase.displayed_price_cents).to eq(original_price_cents)
+        end
+      end
+    end
   end
 end
