@@ -102,7 +102,7 @@ class Subscription::UpdaterService
           params[:offer_code].present?
         end
 
-        if !same_plan_and_price? || (is_resubscribing && discount_changed)
+        if !same_plan_and_price? || (is_resubscribing && discount_changed) || (is_resubscribing && overdue_for_charge && resubscription_has_price_change?)
           self.new_purchase = subscription.update_current_plan!(
             new_variants: variants,
             new_price: price,
@@ -420,6 +420,21 @@ class Subscription::UpdaterService
 
     def tiered_membership?
       subscription.link.is_tiered_membership
+    end
+
+    def resubscription_has_price_change?
+      return false unless tiered_membership?
+
+      current_tier = subscription.tier
+      return false unless current_tier&.apply_price_changes_to_existing_memberships?
+
+      current_tier_price_cents = current_tier.prices.alive.is_buy.find_by(
+        recurrence: price&.recurrence || subscription.recurrence
+      )&.price_cents
+      return false unless current_tier_price_cents
+
+      base_price = original_purchase.displayed_price_cents_before_offer_code || original_purchase.displayed_price_cents
+      base_price != current_tier_price_cents
     end
 
     def new_plan_is_free?
